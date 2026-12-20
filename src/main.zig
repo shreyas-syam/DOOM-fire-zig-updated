@@ -8,8 +8,6 @@ const std = @import("std");
 
 const allocator = std.heap.page_allocator;
 
-var stdout: std.fs.File.Writer = undefined;
-var stdin: std.fs.File.Reader = undefined;
 var g_tty_win: win32.HANDLE = undefined;
 
 ///////////////////////////////////
@@ -100,7 +98,8 @@ pub fn initRNG() !void {
     //rnd setup -- https://ziglearn.org/chapter-2/#random-numbers
     var prng = std.Random.DefaultPrng.init(blk: {
         var seed: u64 = undefined;
-        try std.posix.getrandom(std.mem.asBytes(&seed));
+        const seed_bytes = std.mem.asBytes(&seed);
+        if (std.c.getrandom(seed_bytes.ptr, seed_bytes.len, 0) < 0) return error.RandomSeedUnavailable;
         break :blk seed;
     });
     rand = prng.random();
@@ -117,7 +116,7 @@ pub fn emit(s: []const u8) !void {
         }
         return;
     } else {
-        const sz = try stdout.write(s);
+        const sz = std.c.write(1, s.ptr, s.len);
         if (sz == 0) {
             return;
         } // cauze I c
@@ -231,7 +230,7 @@ pub fn getTermSzLinux() !TermSz {
     //Linux-MacOS Case
 
     //base case - invoked from cmd line
-    const tty_nix = stdout.context.handle;
+    const tty_nix = 1;
     var winsz = std.c.winsize{ .col = 0, .row = 0, .xpixel = 0, .ypixel = 0 };
     const rv = std.c.ioctl(tty_nix, TIOCGWINSZ, @intFromPtr(&winsz));
     const err = std.posix.errno(rv);
@@ -239,11 +238,12 @@ pub fn getTermSzLinux() !TermSz {
     if (rv >= 0) {
         if (winsz.row == 0 or winsz.col == 0) { // ltty IOCTL failed ie in lldb
             //alt case - invoked from inside lldb
-            var lldb_tty_nix = try std.fs.cwd().openFile("/dev/tty", .{});
-            defer lldb_tty_nix.close();
+            const lldb_tty_nix = std.c.open("/dev/tty", .{ .ACCMODE = .RDONLY });
+            if (lldb_tty_nix < 0) return std.posix.unexpectedErrno(std.posix.errno(lldb_tty_nix));
+            defer _ = std.c.close(lldb_tty_nix);
 
             var lldb_winsz = std.c.winsize{ .col = 0, .row = 0, .xpixel = 0, .ypixel = 0 };
-            const lldb_rv = std.c.ioctl(lldb_tty_nix.handle, TIOCGWINSZ, @intFromPtr(&lldb_winsz));
+            const lldb_rv = std.c.ioctl(lldb_tty_nix, TIOCGWINSZ, @intFromPtr(&lldb_winsz));
             const lldb_err = std.posix.errno(lldb_rv);
 
             if (lldb_rv >= 0) {
@@ -339,7 +339,7 @@ pub fn pause() !void {
     try emit(color_reset);
     try emit("Press return to continue...");
     var b: u8 = undefined;
-    b = stdin.readByte() catch undefined;
+    _ = std.c.read(0, @ptrCast(&b), 1);
 
     if (b == 'q') {
         //exit cleanly
@@ -576,11 +576,11 @@ pub fn scrollMarquee() !void {
             try emit(line_clear_to_eol);
             try emit(nl);
 
-            std.time.sleep(10 * std.time.ns_per_ms);
+            sleepNs(10 * std.time.ns_per_ms);
         }
 
         //let quote chill for a second
-        std.time.sleep(1000 * std.time.ns_per_ms);
+        sleepNs(1000 * std.time.ns_per_ms);
 
         //fade out
         fade_idx = fade_len - 1;
@@ -598,7 +598,7 @@ pub fn scrollMarquee() !void {
             try emit(txt[txt_idx * 2 + 1]);
             try emit(line_clear_to_eol);
             try emit(nl);
-            std.time.sleep(10 * std.time.ns_per_ms);
+            sleepNs(10 * std.time.ns_per_ms);
         }
         try emit(nl);
     }
@@ -646,7 +646,7 @@ pub fn initBuf() !void {
     const bs_sz: u64 = screen_sz + overflow_sz;
 
     bs = try allocator.alloc(u8, bs_sz * 2);
-    t_start = std.time.milliTimestamp();
+    t_start = timestampMs();
     resetBuf();
 }
 
@@ -668,7 +668,7 @@ pub fn drawBuf(s: []const u8) void {
 //print buffer to string...can be a decent amount of text!
 pub fn paintBuf() !void {
     try emit(bs[0 .. bs_len - 1]);
-    t_now = std.time.milliTimestamp();
+    t_now = timestampMs();
     bs_frame_tic += 1;
     if (bs_sz_min == 0) {
         //first frame
@@ -689,7 +689,7 @@ pub fn paintBuf() !void {
     fps = @as(f64, @floatFromInt(bs_frame_tic)) / t_dur;
 
     try emit(fg[0]);
-    try emitFmt("mem: {s:.2} min / {s:.2} avg / {s:.2} max [ {d:.2} fps ]", .{ std.fmt.fmtIntSizeBin(bs_sz_min), std.fmt.fmtIntSizeBin(bs_sz_avg), std.fmt.fmtIntSizeBin(bs_sz_max), fps });
+    try emitFmt("mem: {d:.2} KiB min / {d:.2} KiB avg / {d:.2} KiB max [ {d:.2} fps ]", .{ @as(f64, @floatFromInt(bs_sz_min)) / 1024.0, @as(f64, @floatFromInt(bs_sz_avg)) / 1024.0, @as(f64, @floatFromInt(bs_sz_max)) / 1024.0, fps });
 }
 
 // initBuf(); defer freeBuf();
@@ -830,14 +830,22 @@ pub fn showDoomFire() !void {
     }
 }
 
+fn sleepNs(ns: u64) void {
+    var req = std.c.timespec{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
+    _ = std.c.nanosleep(&req, null);
+}
+
+fn timestampMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.REALTIME, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
 ///////////////////////////////////
 // main
 ///////////////////////////////////
 
 pub fn main() anyerror!void {
-    stdout = std.io.getStdOut().writer();
-    stdin = std.io.getStdIn().reader();
-
     try initTerm();
     defer complete() catch {};
 
